@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SlipMold</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M4 4h11v24H4zM17 4h11v24H17z' fill='%231f4fa8'/><path d='M9 4h14c0 10-2 14-3 18h-8c-1-4-3-8-3-18z' fill='%23fff'/></svg>">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <aside id="panel">
+    <header><h1>SlipMold</h1><p>Printed trays for casting plaster molds</p></header>
+    <div id="controls"></div>
+  </aside>
+  <main>
+    <nav>
+      <div id="views" role="group" aria-label="View"></div>
+      <label id="explode"><span>Open mold</span> <input type="range" min="0" max="200" value="50"></label>
+      <span id="busy" role="status"></span>
+    </nav>
+    <div id="stage"><canvas id="view"></canvas><div id="notes" aria-live="polite"></div></div>
+    <section id="results"></section>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
