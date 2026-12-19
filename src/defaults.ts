@@ -1,4 +1,4 @@
-import type { Section, Settings, Vessel, VesselHandle } from './types.ts';
+import type { Pattern, PatternKind, Section, Settings, Vessel, VesselHandle } from './types.ts';
 
 export const BEDS: Record<string, [number, number, number]> = {
   'Prusa CORE One / One+': [250, 220, 270],
@@ -51,6 +51,22 @@ export const handleShapes: Record<string, HandleShape> = {
 
 export const noRibs = { on: false, count: 14, depth: 6, twist: 100, sharpness: 0.6 };
 
+export const noPattern: Pattern = { kind: 'none', depth: 2, sharpness: 1, repeats: 12, rows: 5, twist: 0, foot: 3, rim: 4 };
+
+/** Every pattern with the settings it starts from. Rows suit a vessel about as tall as it is wide. */
+export const patterns: Record<PatternKind, { name: string } & Partial<Pattern>> = {
+  none: { name: 'Plain' },
+  diamond: { name: 'Diamond', depth: 2, sharpness: 1, repeats: 12, rows: 5 },
+  honeycomb: { name: 'Honeycomb', depth: 1.5, sharpness: 0.6, repeats: 14, rows: 6 },
+  scales: { name: 'Scales', depth: 2, sharpness: 0.7, repeats: 14, rows: 9 },
+  hobnail: { name: 'Hobnail', depth: 2, sharpness: 0.5, repeats: 16, rows: 9 },
+  hammered: { name: 'Hammered', depth: 1.5, sharpness: 0.8, repeats: 16, rows: 6 },
+  weave: { name: 'Weave', depth: 2, sharpness: 0.5, repeats: 10, rows: 8 },
+  zigzag: { name: 'Zigzag', depth: 1.5, sharpness: 0.7, repeats: 12, rows: 9 },
+  waves: { name: 'Waves', depth: 1.5, sharpness: 0.3, repeats: 8, rows: 8 },
+  rings: { name: 'Rings', depth: 1.5, sharpness: 0.6, repeats: 12, rows: 9 },
+};
+
 export const sections: Record<string, Pick<Section, 'repeat' | 'points' | 'rounding'>> = {
   Triangle: { repeat: 3, points: [[0, 1]], rounding: 0.25 },
   Square: { repeat: 4, points: [[0, 1]], rounding: 0.12 },
@@ -62,7 +78,7 @@ export const sections: Record<string, Pick<Section, 'repeat' | 'points' | 'round
 const roundSection: Section = { on: false, ...structuredClone(sections.Square), twist: 90, foot: 1, rim: 1 };
 
 /** Everything that makes a vessel other than round, switched off. */
-export const plain = { section: roundSection, ribs: noRibs, twist: { from: 0, to: 1, smooth: false }, ease: true, flatInside: true };
+export const plain = { section: roundSection, ribs: noRibs, pattern: noPattern, twist: { from: 0, to: 1, smooth: false }, ease: true, flatInside: true };
 
 export const presets: Record<string, { vessel: Vessel; settings: Partial<Settings> }> = {
   Mug: {

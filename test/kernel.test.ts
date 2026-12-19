@@ -1,11 +1,12 @@
 import Module, { type Manifold, type ManifoldToplevel, type Vec3 } from 'manifold-3d';
 import { beforeEach, describe, expect, test } from 'vitest';
-import { defaultSettings, handleShapes, presets, sections } from '../src/defaults.ts';
+import { defaultSettings, handleShapes, patterns, presets, sections } from '../src/defaults.ts';
 import { handlePath, highFor, smoothProfile } from '../src/profile.ts';
+import { relief } from '../src/pattern.ts';
 import { trace } from '../src/stamp.ts';
 import { surfaceRadius } from '../src/surface.ts';
 import { Kernel } from '../src/kernel.ts';
-import type { BuildResult, MeshData, Settings, Source } from '../src/types.ts';
+import type { BuildResult, MeshData, PatternKind, Settings, Source } from '../src/types.ts';
 
 let wasm: ManifoldToplevel, kernel: Kernel;
 // A fresh engine each time: builds leave WebAssembly memory behind, as the app's one-shot workers know.
@@ -28,10 +29,17 @@ function check(r: BuildResult) {
     expect(form.status(), p.name).toBe('NoError');
     expect(form.decompose().length, `${p.name} tray is one piece`).toBe(1);
     expect(form.boundingBox().min[2]).toBeCloseTo(0, 3);
+    for (const x of p.pieces) {
+      const m = solid(x.form);
+      expect(m.status(), x.name).toBe('NoError');
+      if (/^(Plate|Tray)/.test(x.name)) expect(m.decompose().length, `${p.name} ${x.name}`).toBe(1);
+      expect(m.boundingBox().min[2]).toBeCloseTo(0, 3);
+    }
     for (const x of p.extras) {
       const m = solid(x.form);
       expect(m.status(), x.name).toBe('NoError');
-      expect(m.decompose().length, `${p.name} ${x.name}`).toBe(x.name === 'Clips' ? 2 : 1);
+      if (!x.name.startsWith('Clips')) expect(m.decompose().length, `${p.name} ${x.name}`).toBe(1);
+      else if (p.extras.length === 3) expect(m.decompose().length).toBe(2);
       expect(m.boundingBox().min[2]).toBeCloseTo(0, 3);
     }
     expect(p.trapped, `${p.name} plaster lifts out of its tray`).toBeLessThan(NOISE);
@@ -391,9 +399,95 @@ describe('imported models', () => {
     const r = kernel.build(imported(wasm.Manifold.cube([44, 44, 88])), { ...defaultSettings, shrinkage: 12 });
     expect(r.moldSize[2]).toBeCloseTo(100, 1);
   });
-  test('an oversized tray is flagged', () => {
-    const r = kernel.build(imported(wasm.Manifold.cube([240, 100, 100])), defaultSettings);
-    expect(r.parts.some(p => !p.fits)).toBe(true);
+});
+
+describe('patterns', () => {
+  for (const [kind, p] of Object.entries(patterns)) if (kind !== 'none') for (const sides of [2, 3, 4] as const) {
+    test(`${kind} in ${sides} sides`, () => {
+      const vessel = structuredClone(presets.Tumbler.vessel), { name: _, ...look } = p;
+      Object.assign(vessel.pattern, look, { kind });
+      const r = kernel.build({ kind: 'vessel', vessel }, { ...defaultSettings, sides });
+      console.log(kind, sides, r.undercutPercent.toFixed(2), r.easedMm.toFixed(2), r.warnings, r.parts.map(x => x.trapped.toFixed(1)).join(' '), solid(r.object).numTri());
+      expect(r.undercutPercent).toBeLessThan(0.3);
+      expect(r.warnings).toEqual([]);
+      check(r);
+    });
+  }
+  test('repeats meet behind, at any sharpness', () => {
+    for (const kind of Object.keys(patterns)) for (const sharp of [0, 0.5, 1]) for (const repeats of [5, 12]) {
+      const f = relief(kind as PatternKind, sharp, repeats);
+      let low = 1, high = 0;
+      for (let v = 0; v < 6; v += 0.037) {
+        expect(f(0, v)).toBeCloseTo(f(repeats, v), 5);
+        for (let u = 0; u < repeats; u += 0.071) { const x = f(u, v); low = Math.min(low, x); high = Math.max(high, x); }
+      }
+      expect(low, kind).toBeGreaterThanOrEqual(0);
+      expect(high, kind).toBeLessThanOrEqual(1);
+      expect(high, `${kind} reaches the profile`).toBeGreaterThan(0.9);
+      if (kind !== 'none') expect(low, `${kind} uses its depth`).toBeLessThan(0.15);
+    }
+  });
+  test('the foot and rim bands stay plain, and a pattern combines with everything else', () => {
+    const vessel = { ...structuredClone(presets.Cornered.vessel), ribs: { ...presets.Twist.vessel.ribs }, footDepth: 3 };
+    vessel.pattern = { ...vessel.pattern, kind: 'honeycomb', twist: 40 };
+    const r = kernel.build({ kind: 'vessel', vessel }, { ...defaultSettings, sides: 4, bottom: true });
+    expect(r.undercutPercent).toBeLessThan(0.3);
+    check(r);
+    const plainOne = structuredClone(presets.Tumbler.vessel), one = structuredClone(plainOne);
+    one.pattern.kind = 'diamond';
+    const a = surfaceRadius(plainOne), b = surfaceRadius(one);
+    for (const z of [1, 2.9, 96, 99]) for (let t = 0; t < 6; t += 0.1) expect(b(t, z)).toBeCloseTo(a(t, z), 6);
+  });
+});
+
+describe('prints larger than the bed', () => {
+  const scaled = (name: string, k: number) => ({ ...presets[name].vessel, profile: presets[name].vessel.profile.map(([r, z]) => [r * k, z * k] as [number, number]) });
+  const cases: [string, () => Source, Partial<Settings>][] = [
+    ['long box', () => imported(wasm.Manifold.cube([240, 100, 100])), {}],
+    ['big vase', () => ({ kind: 'vessel', vessel: scaled('Vase', 1.8) }), presets.Vase.settings],
+    ['big cornered vase', () => ({ kind: 'vessel', vessel: scaled('Cornered', 1.6) }), presets.Cornered.settings],
+    ['wide bowl', () => ({ kind: 'vessel', vessel: scaled('Bowl', 1.9) }), presets.Bowl.settings],
+    ['wide bowl with a core', () => ({ kind: 'vessel', vessel: scaled('Bowl', 1.7) }), { ...presets.Bowl.settings, core: true }],
+    ['big vase with three sides', () => ({ kind: 'vessel', vessel: scaled('Vase', 2) }), { sides: 3, bottom: true }],
+    ['tall tumbler', () => ({ kind: 'vessel', vessel: scaled('Tumbler', 2.4) }), presets.Tumbler.settings],
+    ['tall tumbler with a core', () => ({ kind: 'vessel', vessel: scaled('Tumbler', 2.4) }), { ...presets.Tumbler.settings, core: true }],
+    ['long box, one-piece trays', () => imported(wasm.Manifold.cube([240, 100, 100])), { takeApart: false }],
+    ['wide bowl, one-piece tray', () => ({ kind: 'vessel', vessel: scaled('Bowl', 1.9) }), { ...presets.Bowl.settings, takeApart: false }],
+  ];
+  for (const [name, source, settings] of cases) test(name, () => {
+    const r = kernel.build(source(), { ...defaultSettings, ...settings });
+    console.log(name, r.warnings, r.parts.map(p => `${p.name} trapped=${p.trapped.toFixed(1)} ${[p, ...p.pieces, ...p.extras].map(x => `${x.name}${x.fits ? '' : '!!'} ${x.size.map(v => v.toFixed(0)).join('x')} (${solid(x.form).decompose().length})`).join(', ')}`).join('\n'));
+    for (const p of r.parts) for (const x of [p, ...p.pieces, ...p.extras]) expect(x.fits, `${p.name} ${x.name}`).toBe(true);
+    const split = r.parts.filter(p => p.pieces.length);
+    expect(split.length).toBeGreaterThan(0);
+    for (const p of split) expect(p.pieces.some(x => x.name === 'Joiners'), p.name).toBe(true);
+    check(r);
+  });
+  test('split walls and plates still close around the plaster, and clips hold every wall', () => {
+    for (const r of [kernel.build(imported(wasm.Manifold.cube([240, 100, 100])), defaultSettings),
+      kernel.build({ kind: 'vessel', vessel: scaled('Tumbler', 2.4) }, { ...defaultSettings, sides: 1 })]) {
+      const a = r.parts[0].assembly!, plates = a.plates!.map(solid), walls = a.walls.map(x => solid(x.mesh)), clips = a.clips.map(solid), plaster = solid(a.plaster);
+      expect(walls.length).toBeGreaterThan(2);
+      expect(clips.length).toBe(walls.length);
+      const shell = wasm.Manifold.union([...walls, ...plates]);
+      for (const z of [8, a.height / 2 + 1, a.height - 1]) {
+        const around = plaster.slice(z).hull(), ring = around.offset(1, 'Round').subtract(around);
+        expect(ring.subtract(shell.slice(z)).area(), `at ${z}`).toBeLessThan(2);
+      }
+      walls.forEach((m, i) => {
+        const moved = m.translate(a.walls[i].pull.map(v => v * 1.5) as Vec3);
+        expect(clips.filter(c => moved.intersect(c).volume() > 5).length, 'held by the clips at both ends').toBe(2);
+        expect(clips.every(c => m.intersect(c).volume() < 1)).toBe(true);
+      });
+      plates.forEach((m, i) => plates.slice(i + 1).forEach(o => expect(m.intersect(o).volume()).toBeLessThan(1)));
+    }
+  });
+  test('a core too wide to split is still flagged', () => {
+    const r = kernel.build({ kind: 'vessel', vessel: scaled('Bowl', 4) }, { ...defaultSettings, ...presets.Bowl.settings, core: true });
+    expect(r.parts.find(p => p.name === 'Core')!.fits).toBe(false);
+  });
+  test('a model in the wrong units is refused', () => {
+    expect(() => kernel.build(imported(wasm.Manifold.cube([1800, 1500, 100])), defaultSettings)).toThrow(/units/);
   });
 });
 

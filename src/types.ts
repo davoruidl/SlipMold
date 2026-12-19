@@ -35,6 +35,26 @@ export interface Ribs {
   sharpness: number;
 }
 
+export type PatternKind = 'none' | 'diamond' | 'honeycomb' | 'scales' | 'hobnail' | 'hammered' | 'weave' | 'zigzag' | 'waves' | 'rings';
+
+/** Relief all over the outside. Its highest points touch the profile. */
+export interface Pattern {
+  kind: PatternKind;
+  /** Depth of the grooves at the widest point. Scales with the radius elsewhere. */
+  depth: number;
+  /** 0 = soft, 1 = crisp edges. */
+  sharpness: number;
+  /** How often it repeats around. */
+  repeats: number;
+  /** How often it repeats from foot to rim. */
+  rows: number;
+  /** Turn from foot to rim. */
+  twist: number;
+  /** Plain bands left at the foot and the rim. */
+  foot: number;
+  rim: number;
+}
+
 /** Outline seen from above, scaled at every height to touch the side profile. */
 export interface Section {
   /** Off means round. */
@@ -67,6 +87,7 @@ export interface Vessel {
   handle: VesselHandle;
   section: Section;
   ribs: Ribs;
+  pattern: Pattern;
   twist: Twist;
   /** Fill in places beside the split that would lock in the plaster. */
   ease: boolean;
@@ -163,6 +184,8 @@ export interface Print {
 /** A take-apart tray standing closed around its plaster. */
 export interface TrayAssembly {
   plate: MeshData;
+  /** The plate as the pieces it is printed in, when it is larger than the bed. */
+  plates?: MeshData[];
   plaster: MeshData;
   /** Each opens along its pull. */
   walls: { mesh: MeshData; pull: [number, number, number] }[];
@@ -184,6 +207,8 @@ export interface PartResult {
   size: [number, number, number];
   fits: boolean;
   plasterMl: number;
+  /** Further pieces of a plate or tray larger than the bed, and what joins them. form is the first piece. */
+  pieces: Print[];
   /** Walls and clips of a take-apart tray. Empty when another tray's are used. */
   extras: Print[];
   /** Name of the tray whose walls and clips fit this one too. */

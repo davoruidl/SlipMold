@@ -1,3 +1,4 @@
+import { edges, relief } from './pattern.ts';
 import { radiusAt, smoothProfile } from './profile.ts';
 import type { MeshData, Section, Vessel } from './types.ts';
 
@@ -8,8 +9,11 @@ const EASE_DRAFT = 2 * RAD;
 type P = [number, number];
 const smoothstep = (t: number) => { const x = Math.min(Math.max(t, 0), 1); return x * x * (3 - 2 * x); };
 
+const mod1 = (x: number) => x - Math.floor(x);
+
 /** True when the body is anything other than a plain round one. */
-export const isShaped = (v: Vessel) => v.section.on || (v.ribs.on && v.ribs.depth > 0);
+export const isShaped = (v: Vessel) => v.section.on || (v.ribs.on && v.ribs.depth > 0) || hasPattern(v);
+const hasPattern = (v: Vessel) => v.pattern.kind !== 'none' && v.pattern.depth > 0;
 
 /** Control polygon of the top outline, all repeats, as [angle, radius]. */
 export function sectionCorners({ repeat, points }: Section): P[] {
@@ -79,7 +83,8 @@ export function crests(v: Vessel): { angle: number; turn: number }[] {
 export function surfaceRadius(v: Vessel): (theta: number, z: number) => number {
   const wall = smoothProfile(v.profile);
   const height = wall[wall.length - 1][1], widest = Math.max(...wall.map(p => p[0]));
-  const { ribs, section } = v;
+  const { ribs, section, pattern } = v;
+  const bumps = hasPattern(v) ? relief(pattern.kind, pattern.sharpness, pattern.repeats) : undefined;
   const outline = section.on ? sectionRadius(section) : undefined;
   const twist = twistAt(v, height);
   // Exponent 2 is a soft wave, 1 a knife edge. The small constant keeps edges printable.
@@ -96,6 +101,14 @@ export function surfaceRadius(v: Vessel): (theta: number, z: number) => number {
     if (ribs.on) {
       const s = Math.sin((ribs.count / 2) * (theta - ribs.twist * RAD * turn));
       r -= ribs.depth * (R / widest) * Math.min(1, (s * s + 0.004) ** (power / 2));
+    }
+    if (bumps) {
+      // Runs out over 3 mm next to the plain bands.
+      const ends = Math.min(smoothstep((z - pattern.foot) / 3), smoothstep((height - pattern.rim - z) / 3));
+      if (ends > 0) {
+        const around = mod1((theta - pattern.twist * RAD * turn) / TAU) * pattern.repeats;
+        r -= pattern.depth * (R / widest) * ends * (1 - bumps(around, (z / height) * pattern.rows));
+      }
     }
     return Math.max(r, R * 0.2);
   };
@@ -158,7 +171,21 @@ function ease(r: Float64Array, offset: Float64Array, sides: number) {
 export function shapedBody(v: Vessel, splitAngle: number, sides: number | undefined, coarse = false): MeshData {
   const radius = surfaceRadius(v);
   const height = v.profile[v.profile.length - 1][1];
-  const m = coarse ? 288 : 576, rings = Math.min(Math.ceil(height / (coarse ? 4 : 1.25)), 180);
+  let m = coarse ? 288 : 576;
+  const patterned = hasPattern(v) ? v.pattern : undefined;
+  const fine = Math.min(Math.ceil(height / (coarse ? 4 : 1.25)), patterned ? 220 : 180);
+  // Rings land on the rows of the pattern.
+  let rings = patterned ? Math.max(Math.round(fine / (2 * patterned.rows)), 1) * 2 * patterned.rows : fine;
+  if (patterned?.kind === 'diamond' && !patterned.twist && !coarse) {
+    // Square cells, so the slanted edges of the diamonds run along mesh edges. Still a multiple of 12 around.
+    const { repeats, rows } = patterned;
+    for (let cols = 576; cols >= 240; cols -= 12) {
+      const up = (cols * rows) / repeats;
+      if (cols % (2 * repeats) || up > 200 || (splitAngle * cols) % 360) continue;
+      [m, rings] = [cols, up];
+      break;
+    }
+  }
   const start = splitAngle * RAD;
   const lines = crests(v), twist = twistAt(v, height);
   const positions = new Float32Array(((rings + 1) * m + 2) * 3), index: number[] = [];
@@ -168,8 +195,14 @@ export function shapedBody(v: Vessel, splitAngle: number, sides: number | undefi
     // Move the nearest column onto each corner, so sharp edges stay sharp.
     // Columns on a parting plane (for 2, 3 or 4 sides) have to stay put.
     offset.fill(0);
-    for (const { angle, turn } of lines) {
-      const at = ((((angle + turn * twist(z) - start) / TAU) * m) % m + m) % m;
+    const creases = lines.map(({ angle, turn }) => angle + turn * twist(z));
+    if (patterned) {
+      for (const u of edges(patterned.kind, patterned.sharpness, patterned.repeats, (z / height) * patterned.rows)) {
+        creases.push((u / patterned.repeats) * TAU + patterned.twist * RAD * twist(z));
+      }
+    }
+    for (const angle of creases) {
+      const at = ((((angle - start) / TAU) * m) % m + m) % m;
       const k = Math.round(at) % m;
       if (offset[k] === 0 && k % (m / 12) !== 0) offset[k] = (at - Math.round(at)) * 0.98;
     }
@@ -178,11 +211,19 @@ export function shapedBody(v: Vessel, splitAngle: number, sides: number | undefi
     for (let k = 0; k < m; k++) {
       const a = start + ((k + offset[k]) / m) * TAU;
       positions.set([slice[k] * Math.cos(a), slice[k] * Math.sin(a), z], (q * m + k) * 3);
-      if (q < rings) {
-        const n = (k + 1) % m, A = q * m + k, B = q * m + n, C = A + m, D = B + m;
-        index.push(A, B, D, A, D, C);
-      }
     }
+  }
+  const out = (i: number) => Math.hypot(positions[i * 3], positions[i * 3 + 1]);
+  for (let q = 0; q < rings; q++) for (let k = 0; k < m; k++) {
+    const n = (k + 1) % m, A = q * m + k, B = q * m + n, C = A + m, D = B + m;
+    let other = false;
+    if (patterned) {
+      // Fold each square along the diagonal that follows the surface best.
+      const x = positions[A * 3] + positions[D * 3], y = positions[A * 3 + 1] + positions[D * 3 + 1];
+      const middle = radius(Math.atan2(y, x), ((q + 0.5) / rings) * height);
+      other = Math.abs(out(B) + out(C) - 2 * middle) < Math.abs(out(A) + out(D) - 2 * middle) - 1e-4;
+    }
+    if (other) index.push(A, B, C, B, D, C); else index.push(A, B, D, A, D, C);
   }
   const bottom = (rings + 1) * m, top = bottom + 1;
   positions[top * 3 + 2] = height;

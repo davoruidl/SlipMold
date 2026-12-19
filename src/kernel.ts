@@ -47,6 +47,18 @@ interface Foot {
 /** A side piece: pulled along d, with e = z x d running across it. */
 interface Side { d: Vec2; e: Vec2; phi: number }
 
+/** A seam between two walls: a point on the outline and the way out. */
+interface Seam { p: Vec2; dir: Vec2 }
+
+/** Rails along a seam are wider at their outer edge, so a clip hooks behind them. */
+const NECK = 3, REACH = 6, TIP = 6, LIP = 3;
+/** Bow-tie keys in the underside: pocket depth, half length, half width at the ends and at the waist. */
+const BOW = { deep: 2.6, long: 12, end: 7, waist: 4 };
+/** Pins in the cut faces: half the width across flats, and half the length. */
+const PIN = { r: 3, half: 8 };
+/** Kept free around a piece that had to be cut. */
+const MARGIN = 3;
+
 interface Surface { pos: Float64Array; nrm: Float64Array; area: Float64Array; count: number }
 
 export class Kernel {
@@ -262,7 +274,7 @@ export class Kernel {
       }),
     ]).trimByPlane([0, 0, 1], zBase);
     const toPrint: Mat4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -zBase, 1];
-    return this.finish('Core', this.mainBody(piece, 'Core', warnings), outer, [0, 0, 1], toPrint, top - zBase, { ...s, takeApart: false });
+    return this.finish('Core', this.mainBody(piece, 'Core', warnings), outer, [0, 0, 1], toPrint, top - zBase, { ...s, takeApart: false }, c.axis);
   }
 
   /** Slant of the core tray, which stays in one piece. */
@@ -364,6 +376,7 @@ export class Kernel {
 
     let b = m.boundingBox();
     const size: Vec3 = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+    if (Math.max(...size) > 1200) throw new Error(`This model would be ${(Math.max(...size) / 1000).toFixed(1)} m across in the mold. Check its units and scale.`);
     let filledMl = 0;
     if (s.fillInterior && source.kind === 'mesh') {
       // The space around the object, cut off at the rim, falls apart into the
@@ -665,7 +678,11 @@ export class Kernel {
       for (let i = 0; i < t.length; i += 3) {
         const [x, y, z] = [0, 1, 2].map(j => (p[t[i] * 3 + j] + p[t[i + 1] * 3 + j] + p[t[i + 2] * 3 + j]) / 3);
         if (z < 1 || z > c.size[2] - 0.1 || (handle.on && !handle.separate && x > 0 && Math.abs(y) < (handle.width * handleSize(handle)) / 2 / k + 1)) continue;
-        const gain = Math.hypot(x, y) - radius(Math.atan2(y, x), z * k) / k;
+        // The least at its corners: between them, steep grooves are cut short without being filled.
+        const gain = Math.min(...[0, 1, 2].map(j => {
+          const [a, b, c] = [0, 1, 2].map(i3 => p[t[i + j] * 3 + i3]);
+          return Math.hypot(a, b) - radius(Math.atan2(b, a), c * k) / k;
+        }));
         if (gain > 0.4 && !undercut[i / 3]) undercut[i / 3] = 2;
         easedMm = Math.max(easedMm, gain);
       }
@@ -895,7 +912,7 @@ export class Kernel {
   }
 
   /** Turns a plaster piece (running past its fill line) into tray and plaster meshes. */
-  private finish(name: string, piece: Manifold, outer: Manifold, pull: Vec3, toPrint: Mat4, fill: number, s: Settings): PartResult {
+  private finish(name: string, piece: Manifold, outer: Manifold, pull: Vec3, toPrint: Mat4, fill: number, s: Settings, axis?: Vec2): PartResult {
     const poured = piece.transform(toPrint);
     if (s.takeApart) return this.finishOpen(name, poured, pull, toPrint, fill, s);
     let form = outer.transform(toPrint).subtract(poured);
@@ -903,12 +920,285 @@ export class Kernel {
     if (shells.length > 1) form = this.wasm.Manifold.union(shells.filter(x => x.volume() > 1));
 
     const plaster = poured.trimByPlane([0, 0, -1], -fill);
-    const trapped = Math.max(...[1, 5].map(lift => plaster.translate([0, 0, lift]).intersect(form).volume()));
+    const cut = this.cutUp(form, s, { poured, axis });
+    const whole = cut?.whole ?? form, lowered = plaster.translate([0, 0, cut?.raised ?? 0]);
+    const trapped = Math.max(cut?.clash ?? 0, ...[1, 5].map(lift => lowered.translate([0, 0, lift]).intersect(whole).volume()));
 
     return {
-      ...this.lay(name, form, s), pull, trapped, plasterMl: ml(plaster.volume()), extras: [],
+      ...this.lay(name, cut?.pieces[0] ?? form, s), pull, trapped, plasterMl: ml(plaster.volume()), extras: [],
+      pieces: cut ? this.cutPrints('Tray', cut, s) : [],
       plaster: meshOf(plaster.transform(inverse(toPrint))),
     };
+  }
+
+  /** Whether a print fits in any of the turns that lay tries. */
+  private fitsBed(form: Manifold, s: Settings, margin = 0): boolean {
+    for (let a = 0; a <= 90; a += 5) {
+      const { min, max } = form.rotate([0, 0, a]).boundingBox();
+      if (max.every((v, i) => v - min[i] <= s.bed[i] - (i < 2 ? 2 * margin : 0))) return true;
+    }
+    return false;
+  }
+
+  /** Dovetail rail standing on z = 0, pointing along x from r0. Wider at the bottom, so a clip tightens as it slides down. */
+  private rail(r0: number, inner: number, height: number, grow: number): Manifold {
+    const taper = Math.min(0.015, 1.2 / height);
+    return this.wasm.Manifold.extrude(new this.wasm.CrossSection([[
+      [inner, -NECK], [r0, -NECK], [r0 + REACH, -TIP], [r0 + REACH, TIP], [r0, NECK], [inner, NECK],
+    ]]).offset(grow, 'Miter', 4), height, 0, 0, [1, 1 - (taper * height) / TIP]);
+  }
+
+  /** Clip for such a rail, in pieces if it is longer than the bed. */
+  private clip(r0: number, height: number, s: Settings): Manifold[] {
+    const long = Math.max(height - 14, height * 0.6), up = (height - long) / 2, wide = TIP + s.clipGap + LIP;
+    const whole = this.wasm.Manifold.cube([REACH + s.clipGap + LIP - 0.3, 2 * wide, long]).translate([r0 + 0.3, -wide, up])
+      .subtract(this.rail(r0, -3, height, s.clipGap));
+    const n = Math.ceil(long / (Math.max(s.bed[0], s.bed[1]) - 2 * MARGIN));
+    // Not cut where the walls are, so a clip bridges every joint.
+    const at = (i: number) => up + (long * (i - (i > 0 && i < n ? 0.2 : 0))) / n;
+    return Array.from({ length: n }, (_, i) => (n === 1 ? whole : whole.trimByPlane([0, 0, 1], at(i) + 0.1).trimByPlane([0, 0, -1], 0.1 - at(i + 1))));
+  }
+
+  /** Clips lying on their backs, side by side, on as many beds as they need. */
+  private clipPrints(clip: Manifold[], count: number, s: Settings): Print[] {
+    const flat = clip.map(m => m.rotate([0, 90, 0])), all = Array.from({ length: count }, () => flat).flat();
+    const pitch = 2 * (TIP + s.clipGap + LIP) + 6, room = Math.max(Math.floor((Math.min(s.bed[0], s.bed[1]) - 2 * MARGIN + 6) / pitch), 1);
+    const beds = Math.ceil(all.length / room);
+    return Array.from({ length: beds }, (_, b) => this.lay(beds > 1 ? `Clips ${b + 1}` : 'Clips',
+      this.wasm.Manifold.union(all.slice(b * room, (b + 1) * room).map((m, i) => {
+        const q = m.boundingBox();
+        return m.translate([-q.min[0], i * pitch, -q.min[2]]);
+      })), s));
+  }
+
+  /** Collar around a joint between stacked pieces. It belongs to the lower one, and the upper one drops into it. */
+  private collar(form: Manifold, h: number, keepOut: Manifold[]): Manifold {
+    const { Manifold, CrossSection } = this.wasm, GAP = 0.15, THICK = 2, STEP = 0.2;
+    const outer = (z: number) => new CrossSection(form.slice(z).toPolygons().filter(p => shoelace(p) > 0));
+    const layers: Manifold[] = [];
+    for (let z = h - 4; z < h + 6 - 1e-6; z += STEP) {
+      const o = outer(z + STEP / 2), grow = Math.min(GAP + THICK, (z - (h - 4) + STEP) * 0.6);
+      // The inner side only opens up above the joint.
+      const ring = o.offset(grow, 'Round', 2, 64).subtract(z < h - 1e-6 ? o.offset(-0.3, 'Miter', 4) : outer(z + STEP).add(o).offset(GAP, 'Round', 2, 64));
+      layers.push(Manifold.extrude(ring, STEP + (z + STEP < h + 6 - 1e-6 ? 0.01 : 0)).translate([0, 0, z]));
+    }
+    return keepOut.reduce((m, k) => m.subtract(k), Manifold.union(layers));
+  }
+
+  /** Heights at which something this tall is cut. */
+  private levels(height: number, s: Settings): number[] {
+    if (height <= s.bed[2]) return [];
+    const n = Math.ceil(height / (s.bed[2] - 8));
+    return Array.from({ length: n - 1 }, (_, i) => (height * (i + 1)) / n);
+  }
+
+  /**
+   * Cuts a plate or tray that is larger than the bed into a grid of pieces.
+   * Bow-tie keys in the underside and pins in the cut faces join them. A tray
+   * with its own walls (shell given) also gets a rail and a clip where a cut
+   * runs through a wall, and collars between stacked pieces.
+   */
+  private cutUp(form: Manifold, s: Settings, shell?: { poured: Manifold; axis?: Vec2 }) {
+    if (this.fitsBed(form, s)) return undefined;
+    const { Manifold, CrossSection } = this.wasm;
+    // The keys need a thicker floor than a one-piece tray has.
+    const raised = shell ? Math.max(BOW.deep + 1.4 - s.base, 0) : 0;
+    if (raised) form = form.translate([0, 0, raised]).add(Manifold.extrude(form.slice(0.02), raised + 0.02));
+    const poured = shell?.poured.translate([0, 0, raised]);
+    const b = form.boundingBox(), size = [0, 1].map(i => b.max[i] - b.min[i]), H = b.max[2], zs = this.levels(H, s);
+    const most = shell?.axis ? 2 : 5;
+    const cutsAt = (axis: 0 | 1, n: number) => n === 2 && shell?.axis ? [shell.axis[axis]]
+      : Array.from({ length: n - 1 }, (_, i) => b.min[axis] + (size[axis] * (i + 1)) / n);
+    const counts: [number, number][] = [];
+    for (let i = 1; i <= most; i++) for (let j = 1; j <= most; j++) if (i * j <= 12) counts.push([i, j]);
+    const longest = ([i, j]: [number, number]) => Math.max(size[0] / i, size[1] / j);
+    counts.sort((p, q) => p[0] * p[1] - q[0] * q[1] || longest(p) - longest(q));
+
+    // Hopeless grids are ruled out without building them.
+    const across = Math.hypot(s.bed[0], s.bed[1]), narrow = Math.max(s.bed[0], s.bed[1]);
+    for (const [nx, ny] of counts) {
+      if (!shell?.axis && (longest([nx, ny]) > across || Math.min(size[0] / nx, size[1] / ny) > narrow)) continue;
+      const planes = [...cutsAt(0, nx).map(at => ({ axis: 0 as const, at })), ...cutsAt(1, ny).map(at => ({ axis: 1 as const, at }))];
+      const split = (m: Manifold, heights = zs): Manifold[] => {
+        let cells = [m];
+        const cut = (n: Vec3, at: number) => {
+          cells = cells.flatMap(c => [c.trimByPlane(n.map(v => -v) as Vec3, 0.05 - at), c.trimByPlane(n, at + 0.05)]).filter(c => !c.isEmpty());
+        };
+        for (const { axis, at } of planes) cut(axis ? [0, 1, 0] : [1, 0, 0], at);
+        // Stacked pieces rest on each other without a gap.
+        for (const z of heights) cells = cells.flatMap(c => [c.trimByPlane([0, 0, -1], -z), c.trimByPlane([0, 0, 1], z)]).filter(c => !c.isEmpty());
+        return cells.flatMap(c => c.decompose()).filter(c => c.volume() > 5);
+      };
+      let whole = form;
+      const seams: { place: (m: Manifold) => Manifold; r0: number }[] = [];
+      if (shell) {
+        for (const { axis, at } of planes) {
+          const near = form.trimByPlane(axis ? [0, 1, 0] : [1, 0, 0], at - 12).trimByPlane(axis ? [0, -1, 0] : [-1, 0, 0], -at - 12);
+          const q = near.boundingBox(), foot = near.slice(0.02).bounds(), across = axis ? 0 : 1;
+          for (const k of [1, -1]) {
+            const reach = k > 0 ? q.max[across] : -q.min[across], low = k > 0 ? foot.max[across] : -foot.min[across];
+            const angle = axis ? (k > 0 ? 0 : 180) : 90 * k;
+            const place = (m: Manifold) => m.rotate([0, 0, angle]).translate(axis ? [0, at, 0] : [at, 0, 0]);
+            const r0 = reach + 2;
+            seams.push({ place, r0 });
+            whole = whole.add(place(this.rail(r0, low - 3, H, 0)));
+          }
+        }
+        whole = whole.subtract(poured!);
+      }
+      if (!split(whole).every(c => this.fitsBed(c, s, MARGIN) && (zs.length > 0 || c.boundingBox().min[2] < 0.01))) continue;
+
+      const within = (m: Manifold, inside: Manifold) => inside.intersect(m).volume() > m.volume() * 0.9995;
+      const joiners: { placed: Manifold; hole: Manifold; flat: Manifold }[] = [];
+
+      // Keys along every cut, clear of the dimples and of each other.
+      const bow = (grow: number, deep: number) => Manifold.extrude(new CrossSection([[
+        [-BOW.long, -BOW.end], [0, -BOW.waist], [BOW.long, -BOW.end], [BOW.long, BOW.end], [0, BOW.waist], [-BOW.long, BOW.end],
+      ]]).offset(grow, 'Miter', 4), deep);
+      const floor = whole.trimByPlane([0, 0, -1], -(BOW.deep + 1.2));
+      for (const { axis, at } of planes) {
+        const along = axis ? 0 : 1;
+        const place = (m: Manifold, v: number) => (axis ? m.rotate([0, 0, 90]).translate([v, at, 0]) : m.translate([at, v, 0]));
+        const cross = planes.filter(p => p.axis !== axis).map(p => p.at);
+        let last = -Infinity;
+        for (let v = b.min[along] + BOW.end + 3; v < b.max[along] - BOW.end - 3; v += 4) {
+          if (v - last < 40 || cross.some(c => Math.abs(c - v) < BOW.long + BOW.end + 3) || !within(place(bow(1.5, BOW.deep + 1.2), v), floor)) continue;
+          last = v;
+          joiners.push({ placed: place(bow(0, BOW.deep - 0.3), v), hole: place(bow(0.12, BOW.deep + 0.5), v).translate([0, 0, -0.5]), flat: bow(0, BOW.deep - 0.3) });
+        }
+      }
+
+      // Octagonal pins, so holes print without supports whichever way they run.
+      const pin = (grow: number, half: number) => Manifold.cylinder(2 * half, (PIN.r + grow) / Math.cos(Math.PI / 8), undefined, 8, true).rotate([0, 0, 22.5]);
+      const pins = (section: CrossSection, place: (m: Manifold, p: Vec2) => Manifold) => {
+        for (const area of section.offset(-PIN.r - 2.2, 'Round', 2, 16).decompose()) {
+          const pts = area.toPolygons().flat(), chosen: Vec2[] = [];
+          const gap = (p: Vec2) => Math.min(...chosen.map(c => Math.hypot(c[0] - p[0], c[1] - p[1])));
+          const { min, max } = area.bounds();
+          chosen.push([min[0] - 1e4, (min[1] + max[1]) / 2]); // farthest first, starting from one side
+          for (let found = 0, tries = 0; found < 2 && tries < 12 && pts.length; tries++) {
+            const p = pts.reduce((a, c) => (gap(c) > gap(a) ? c : a));
+            if (gap(p) < 20) break;
+            pts.splice(pts.indexOf(p), 1);
+            if (!within(place(pin(1.4, PIN.half + 2), p), whole)) continue;
+            if (!found) chosen.length = 0;
+            found++;
+            chosen.push(p);
+            joiners.push({ placed: place(pin(0, PIN.half), p), hole: place(pin(0.12, PIN.half + 0.6), p), flat: pin(0, PIN.half).rotate([90, 0, 0]).translate([0, 0, PIN.r]) });
+          }
+        }
+      };
+      for (const { axis, at } of planes) {
+        // Cut face as (along, up).
+        const turn: Mat4 = axis ? [1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, -at, 1] : [0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -at, 1];
+        const face = whole.transform(turn).slice(1e-4);
+        const bounds = [b.min[axis ? 0 : 1], ...planes.filter(p => p.axis !== axis).map(p => p.at), b.max[axis ? 0 : 1]];
+        const tiers = [BOW.deep + 1, ...zs, H];
+        for (let i = 0; i + 1 < bounds.length; i++) for (let j = 0; j + 1 < tiers.length; j++) {
+          const w = bounds[i + 1] - bounds[i], h = tiers[j + 1] - tiers[j];
+          pins(face.intersect(CrossSection.square([w - 8, h]).translate([bounds[i] + 4, tiers[j]])),
+            (m, [v, z]) => (axis ? m.rotate([90, 0, 0]).translate([v, at, z]) : m.rotate([0, 90, 0]).translate([at, v, z])));
+        }
+      }
+      const lanes = (axis: 0 | 1) => [b.min[axis] - 50, ...planes.filter(p => p.axis === axis).map(p => p.at), b.max[axis] + 50];
+      for (const z of zs) {
+        const face = whole.slice(z), X = lanes(0), Y = lanes(1);
+        for (let i = 0; i + 1 < X.length; i++) for (let j = 0; j + 1 < Y.length; j++) {
+          pins(face.intersect(CrossSection.square([X[i + 1] - X[i] - 4, Y[j + 1] - Y[j] - 4]).translate([X[i] + 2, Y[j] + 2])),
+            (m, [x, y]) => m.translate([x, y, z]));
+        }
+      }
+
+      if (joiners.length) whole = whole.subtract(Manifold.union(joiners.map(j => j.hole)));
+      const clip = seams.length ? this.clip(0, H, s) : [];
+      const onRail = seams.map(({ place, r0 }) => place(Manifold.union(clip).translate([r0, 0, 0])));
+      let pieces = split(whole);
+      if (shell) {
+        const keepOut = seams.map(({ place, r0 }) => place(Manifold.cube([40, 26, H]).translate([r0 - 1, -13, 0])));
+        for (const z of zs) {
+          const parts = split(this.collar(whole, z, keepOut), []);
+          pieces = pieces.map(p => {
+            const q = p.boundingBox();
+            if (Math.abs(q.max[2] - z) > 0.01) return p;
+            const mine = parts.filter(c => { const a = c.boundingBox(), m = [0, 1].map(i => (a.min[i] + a.max[i]) / 2); return m.every((v, i) => v > q.min[i] - 3 && v < q.max[i] + 3); });
+            return Manifold.union([p, ...mine]);
+          });
+        }
+      }
+      const placed = [...joiners.map(j => j.placed), ...onRail], joined = Manifold.union(pieces);
+      const clash = Math.max(0, ...placed.map(m => m.intersect(joined).volume()));
+      return { pieces, whole, raised, clash, joiners: joiners.map(j => j.flat), clip, clips: seams.length, planes };
+    }
+    return undefined;
+  }
+
+  /** Every print after the first for something that was cut. */
+  private cutPrints(name: string, cut: NonNullable<ReturnType<Kernel['cutUp']>>, s: Settings): Print[] {
+    const prints = cut.pieces.slice(1).map((m, i) => this.lay(`${name} ${i + 2}`, m, s));
+    if (cut.joiners.length) {
+      const across = Math.floor((Math.min(s.bed[0], s.bed[1]) - 2 * MARGIN) / 30);
+      prints.push(this.lay('Joiners', this.wasm.Manifold.union(cut.joiners.map((m, i) => m.translate([(i % across) * 30, Math.floor(i / across) * 22, 0]))), s));
+    }
+    if (cut.clips) prints.push(...this.clipPrints(cut.clip, cut.clips, s));
+    return prints;
+  }
+
+  /**
+   * Extra seams for walls too long for the bed. Follows the outline from one
+   * seam to the next and cuts where it is straight, away from the plate's cuts.
+   */
+  private wallCuts(path: Vec2[], s: Settings, planes: { axis: 0 | 1; at: number }[]): Seam[] | undefined {
+    const out = s.wall + 2.2 + REACH, STEP = 4;
+    const at: number[] = [0];
+    for (let i = 1; i < path.length; i++) at.push(at[i - 1] + Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]));
+    const total = at[at.length - 1], n = Math.ceil(total / STEP);
+    const point = (d: number): { p: Vec2; n: Vec2 } => {
+      d = Math.min(Math.max(d, 0), total);
+      let i = 1;
+      while (i < path.length - 1 && at[i] < d) i++;
+      const [x, y] = path[i - 1], [u, v] = path[i], len = at[i] - at[i - 1] || 1, f = (d - at[i - 1]) / len;
+      return { p: [x + (u - x) * f, y + (v - y) * f], n: [(v - y) / len, -(u - x) / len] };
+    };
+    const spots = Array.from({ length: n + 1 }, (_, i) => point((i / n) * total));
+    const straight = (i: number) => {
+      const d = (i / n) * total;
+      if (d < 22 || d > total - 22) return false;
+      if (planes.some(q => Math.abs(spots[i].p[q.axis] - q.at) < 14)) return false;
+      const a = point(d - 14).n, c = point(d + 14).n;
+      return a[0] * c[0] + a[1] * c[1] > Math.cos(22 * RAD);
+    };
+    const room = [s.bed[0] - 2 * MARGIN, s.bed[1] - 2 * MARGIN];
+    const fits = (i: number, j: number) => {
+      if (Math.hypot(spots[j].p[0] - spots[i].p[0], spots[j].p[1] - spots[i].p[1]) > Math.hypot(...room)) return false;
+      const pts = spots.slice(i, j + 1).flatMap(({ p, n: q }): Vec2[] => [p, [p[0] + q[0] * out, p[1] + q[1] * out]]);
+      for (let a = 0; a <= 90; a += 5) {
+        const c = Math.cos(a * RAD), t = Math.sin(a * RAD);
+        const x = pts.map(p => p[0] * c - p[1] * t), y = pts.map(p => p[0] * t + p[1] * c);
+        // Half a rail sticks out at either end.
+        if (Math.max(...x) - Math.min(...x) + 12 <= room[0] && Math.max(...y) - Math.min(...y) + 12 <= room[1]) return true;
+      }
+      return false;
+    };
+    /** Farthest cuts first, with no piece longer than cap. */
+    const walk = (cap: number): number[] | undefined => {
+      const cuts: number[] = [];
+      for (let from = 0; ;) {
+        const good = (j: number) => ((j - from) / n) * total <= cap && fits(from, j);
+        if (good(n)) return cuts;
+        let next = -1;
+        for (let j = n - 1; j > from + 3; j--) if (straight(j) && good(j)) { next = j; break; }
+        if (next < 0 || cuts.length > 8) return undefined;
+        cuts.push(next);
+        from = next;
+      }
+    };
+    let best = walk(Infinity);
+    // Same number of pieces, but about equally long.
+    if (best?.length) {
+      let lo = total / (best.length + 1), hi = total;
+      while (hi - lo > 4) { const cap = (lo + hi) / 2, w = walk(cap); if (w && w.length <= best.length) { best = w; hi = cap; } else lo = cap; }
+    }
+    return best?.map(i => ({ p: spots[i].p, dir: spots[i].n }));
   }
 
   /** Centres a print on the bed, and turns it only if it does not fit straight. */
@@ -929,7 +1219,8 @@ export class Kernel {
   /**
    * Tray that comes apart: a face plate, two wall halves that grip a ridge
    * around its edge, and two clips that slide down over the seams. The seams sit
-   * at the far ends of the outline, so both halves pull straight off.
+   * at the far ends of the outline, so both halves pull straight off. Walls too
+   * long for the bed get more seams and clips, and the plate is cut up and keyed.
    */
   private finishOpen(name: string, poured: Manifold, pull: Vec3, toPrint: Mat4, fill: number, s: Settings): PartResult {
     const { Manifold, CrossSection } = this.wasm;
@@ -961,61 +1252,91 @@ export class Kernel {
     }
     const w: Vec2 = [-u[1], u[0]];
     const far = (k: number) => rim.reduce((a, b) => (k * (b[0] * u[0] + b[1] * u[1]) > k * (a[0] * u[0] + a[1] * u[1]) ? b : a));
-    const ends = [{ p: far(1), k: 1 }, { p: far(-1), k: -1 }];
-
-    // Rails along the seams are wider at their outer edge, so a clip hooks behind
-    // them, and wider at the bottom, so it pulls tighter as it slides down.
-    const BAND = 1.6, NECK = 3, REACH = 6, TIP = 6, LIP = 3, r0 = s.wall + BAND + 0.6;
-    const taper = Math.min(0.015, 1.2 / fill);
-    const rail = (grow: number) => Manifold.extrude(new CrossSection([[
-      [-3, -NECK], [r0, -NECK], [r0 + REACH, -TIP], [r0 + REACH, TIP], [r0, NECK], [-3, NECK],
-    ]]).offset(grow, 'Miter', 4), fill, 0, 0, [1, 1 - (taper * fill) / TIP]);
-    const place = (m: Manifold, { p, k }: typeof ends[0]) => m.rotate([0, 0, Math.atan2(k * u[1], k * u[0]) / RAD]).translate([p[0], p[1], 0]);
+    const p1 = far(1), p2 = far(-1);
+    const BAND = 1.6, r0 = s.wall + BAND + 0.6, SEAM = 0.1;
+    const place = (m: Manifold, { p, dir }: Seam) => m.rotate([0, 0, Math.atan2(dir[1], dir[0]) / RAD]).translate([p[0], p[1], 0]);
+    const cut = this.cutUp(plate, s);
+    const i1 = rim.indexOf(p1), i2 = rim.indexOf(p2);
+    /** Outline from one end to the other, counterclockwise. */
+    const path = (from: number, to: number): Vec2[] => Array.from({ length: ((to - from + rim.length) % rim.length) + 1 }, (_, i) => rim[(from + i) % rim.length]);
+    const halves = [path(i1, i2), path(i2, i1)];
+    const extra = halves.map(h => this.wallCuts(h, s, cut?.planes ?? []) ?? []);
+    const ends: Seam[] = [{ p: p1, dir: u }, { p: p2, dir: [-u[0], -u[1]] }, ...extra.flat()];
+    const zs = this.levels(fill, s);
 
     const ring = (grow: number) => outline.offset(s.wall + grow, 'Round', 2, 96);
     const step = (wide: number, z: number, thin: number) => Manifold.hull([[ring(wide), z], [ring(0), thin]]
       .flatMap(([o, h]) => (o as CrossSection).toPolygons().flat().map(([x, y]): Vec3 => [x, y, h as number])));
-    const shell = Manifold.union([
+    let shell = Manifold.union([
       prism(ring(0), 0, fill), prism(ring(BAND), 0, 4), step(BAND, 4 - EPS, 4 + BAND),
       prism(ring(BAND), fill - 4, fill), step(BAND, fill - 4 + EPS, fill - 4 - BAND),
-      ...ends.map(e => place(rail(0), e)),
+      ...ends.map(e => place(this.rail(r0, -3, fill, 0), e)),
     ]).subtract(prism(outline, -1, fill + 1)).subtract(ridge(0.25));
 
     const R = 2000, at = (p: Vec2, a: number, b: number): Vec2 => [p[0] + u[0] * a + w[0] * b, p[1] + u[1] * a + w[1] * b];
-    const [p1, p2] = ends.map(e => e.p);
-    const SEAM = 0.1;
-    const walls = [1, -1].map(k => {
-      const loop = [p1, at(p1, R, 0), at(p1, R, k * R), at(p2, -R, k * R), at(p2, -R, 0), p2];
-      const half = new CrossSection([k > 0 ? loop : loop.reverse()]).offset(-SEAM, 'Miter', 4);
-      return { body: biggest(shell.intersect(prism(half, -1, fill + 1))), pull: [k * w[0], k * w[1], 0] as Vec3 };
-    });
+    const keepOut = ends.map(e => place(Manifold.cube([40, 26, fill]).translate([r0 - 1, -13, 0]), e));
+    const collars = zs.map(z => this.collar(shell, z, keepOut).subtract(prism(outline, -1, fill + 1)));
+    /** Closed ring of walls to its separate pieces, in order around the plate. */
+    const open = (m: Manifold) => {
+      const slit = extra.flat().map(e => place(Manifold.cube([r0 + REACH + 8, 2 * SEAM, fill + 2]).translate([-4, -SEAM, -1]), e));
+      const cutOpen = slit.length ? m.subtract(Manifold.union(slit)) : m;
+      return [1, -1].flatMap((k, side) => {
+        const loop = [p1, at(p1, R, 0), at(p1, R, k * R), at(p2, -R, k * R), at(p2, -R, 0), p2];
+        const half = new CrossSection([k > 0 ? loop : loop.reverse()]).offset(-SEAM, 'Miter', 4);
+        const body = cutOpen.intersect(prism(half, -1, fill + 1));
+        if (!extra[side].length) return [{ body: biggest(body), pull: [k * w[0], k * w[1], 0] as Vec3 }];
+        const bits = body.decompose(), stops = [halves[side][0], ...extra[side].map(e => e.p), halves[side][halves[side].length - 1]];
+        return stops.slice(1).map((to, i) => {
+          const from = stops[i], len = Math.hypot(to[0] - from[0], to[1] - from[1]);
+          // Straight away from the line between its two seams.
+          const pullTo: Vec3 = [(to[1] - from[1]) / len, -(to[0] - from[0]) / len, 0];
+          // The wall touching the middle of this stretch, which is the one that starts and ends at its seams.
+          const score = (b: Manifold) => {
+            const q = b.boundingBox(), c = [from, to].map(p => Math.hypot(...[0, 1].map(j => Math.max(q.min[j] - p[j], p[j] - q.max[j], 0))));
+            return Math.max(...c) * 1e6 - b.volume();
+          };
+          const mine = bits.reduce((a, b) => (score(b) < score(a) ? b : a));
+          bits.splice(bits.indexOf(mine), 1);
+          return { body: mine, pull: pullTo };
+        });
+      });
+    };
+    const bare = shell;
+    if (collars.length) shell = Manifold.union([shell, ...collars]);
+    const walls = open(shell);
 
-    const long = Math.max(fill - 14, fill * 0.6), up = (fill - long) / 2, wide = TIP + s.clipGap + LIP;
-    const clip = Manifold.cube([REACH + s.clipGap + LIP - 0.3, 2 * wide, long]).translate([r0 + 0.3, -wide, up]).subtract(rail(s.clipGap));
-    const clips = ends.map(e => place(clip, e));
+    const clip = this.clip(r0, fill, s);
+    const clips = ends.map(e => place(Manifold.union(clip), e));
 
     const plaster = poured.trimByPlane([0, 0, -1], -fill);
     const body = plaster.add(plate);
     const hit = (m: Manifold, by: Vec3, others: Manifold[]) => others.reduce((a, o) => a + m.translate(by).intersect(o).volume(), 0);
     const trapped = Math.max(
+      cut?.clash ?? 0,
       ...[1, 5].map(d => hit(plaster, [0, 0, d], [plate])),
-      ...[0, 1, 5].flatMap(d => walls.map(({ body: m, pull: q }, i) => hit(m, [q[0] * d, q[1] * d, 0], [body, walls[1 - i].body]))),
+      ...[0, 1, 5].flatMap(d => walls.map(({ body: m, pull: q }, i) => hit(m, [q[0] * d, q[1] * d, 0], [body, ...walls.filter((_, j) => j !== i).map(x => x.body)]))),
       ...[0, 2, 10].flatMap(d => clips.map(m => hit(m, [0, 0, d], walls.map(x => x.body)))),
     );
 
     const { min } = outline.bounds();
     const key = `${fill.toFixed(1)} ${rim.map(([x, y]) => `${Math.abs(x - min[0]).toFixed(1)},${Math.abs(y - min[1]).toFixed(1)}`).sort().join(' ')}`;
     const assembly: TrayAssembly = {
-      plate: meshOf(plate), plaster: meshOf(plaster), height: fill, key,
+      plate: meshOf(plate), plates: cut?.pieces.map(meshOf), plaster: meshOf(plaster), height: fill, key,
       walls: walls.map(x => ({ mesh: meshOf(x.body), pull: x.pull })), clips: clips.map(meshOf),
     };
-    // Clips print lying on their backs, side by side.
-    const flat = clip.rotate([0, 90, 0]);
+    // Walls taller than the bed are stacked. Each collar goes with the wall below it.
+    const tiers = [0, ...zs, fill];
+    const stack = zs.length ? tiers.slice(1).map((top, i) => {
+      const part = bare.trimByPlane([0, 0, 1], tiers[i]).trimByPlane([0, 0, -1], -top);
+      const onTop = i ? part.subtract(collars[i - 1]) : part;
+      return open(collars[i] ? onTop.add(collars[i]) : onTop);
+    }) : [walls];
     return {
-      ...this.lay(name, plate, s), pull, trapped, plasterMl: ml(plaster.volume()), assembly,
+      ...this.lay(name, cut?.pieces[0] ?? plate, s), pull, trapped, plasterMl: ml(plaster.volume()), assembly,
+      pieces: cut ? this.cutPrints('Plate', cut, s) : [],
       extras: [
-        this.lay('Wall A', walls[0].body, s), this.lay('Wall B', walls[1].body, s),
-        this.lay('Clips', flat.add(flat.translate([0, 2 * wide + 6, 0])), s),
+        ...stack.flatMap((level, i) => level.map((x, j) => this.lay(`Wall ${String.fromCharCode(65 + j)}${zs.length ? ` level ${i + 1}` : ''}`, x.body, s))),
+        ...this.clipPrints(clip, ends.length, s),
       ],
       plaster: meshOf(plaster.transform(inverse(toPrint))),
     };
