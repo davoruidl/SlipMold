@@ -122,7 +122,14 @@ export class Viewer {
     if (this.view === 'trays') this.frame();
   }
 
-  private draw() { this.renderer.render(this.scene, this.camera); }
+  private draw() {
+    // Many prints side by side are metres wide, so what the camera can see grows with its distance.
+    const d = this.camera.position.distanceTo(this.controls.target);
+    this.camera.near = Math.max(d / 200, 0.5);
+    this.camera.far = d * 4 + 4000;
+    this.camera.updateProjectionMatrix();
+    this.renderer.render(this.scene, this.camera);
+  }
 
   /** Edges sharper than the crease angle, in radians, are shown as edges. */
   private geometry(m: MeshData, crease = 0.45): THREE.BufferGeometry {

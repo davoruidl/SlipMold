@@ -618,8 +618,8 @@ function clearFiles() {
 }
 function fail(e: unknown) {
   stage.classList.add('stale');
-  clearFiles();
   notes({ bad: true, text: e instanceof Error ? e.message : String(e) });
+  clearFiles();
 }
 
 async function load(f: File) {
@@ -667,8 +667,9 @@ let reduced: number | undefined;
 async function rebuild() {
   const mine = ++round;
   const src = source();
-  if (!src) { clearFiles(); notes({ text: 'Open a model to start.' }); busy('No model'); stage.classList.add('stale'); return; }
+  if (!src) { notes({ text: 'Open a model to start.' }); busy('No model'); clearFiles(); stage.classList.add('stale'); return; }
   busy('Building');
+  drawFiles();
   try {
     const all = await settings();
     if (mine !== round) return;
@@ -699,7 +700,11 @@ function pick(i: number) { picked = i; viewer.focusPrint(i); drawFiles(); drawPa
 
 function drawFiles() {
   const ready = !!downloadAll;
-  files.replaceChildren(...[...new Set(prints.map(p => p.part))].flatMap(part => [
+  if (!prints.length) {
+    const busy = statusButton.textContent === 'Building';
+    files.replaceChildren(h('p', { className: 'hint' }, busy ? 'Working out the prints. Detailed shapes take a few seconds.'
+      : isVessel() || model ? 'There are no prints, because the mold could not be built. The message above says why.' : 'Open a model in the Shape step to get its prints.'));
+  } else files.replaceChildren(...[...new Set(prints.map(p => p.part))].flatMap(part => [
     h('h3', {}, part),
     ...prints.flatMap((p, i) => {
       if (p.part !== part) return [];
